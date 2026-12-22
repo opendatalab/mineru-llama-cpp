@@ -1,0 +1,139 @@
+diff --git a/common/common.h b/common/common.h
+index 9b9e892..dc72b76 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -243,6 +243,7 @@ struct common_params_sampling {
+     float   temp               = 0.80f;  // <= 0.0 to sample greedily, 0.0 to not output probabilities
+     float   dynatemp_range     = 0.00f;  // 0.0 = disabled
+     float   dynatemp_exponent  = 1.00f;  // controls how entropy maps to temperature in dynamic temperature sampler
++    int32_t no_repeat_ngram_size = 0;    // block repeated n-grams in generated tokens only (0 = disabled)
+     int32_t penalty_last_n     = 64;     // last n tokens to penalize (0 = disable penalty)
+     float   penalty_repeat     = 1.00f;  // 1.0 = disabled
+     float   penalty_freq       = 0.00f;  // 0.0 = disabled
+diff --git a/common/no-repeat-ngram.h b/common/no-repeat-ngram.h
+new file mode 100644
+index 0000000..8c43f76
+--- /dev/null
++++ b/common/no-repeat-ngram.h
+@@ -0,0 +1,23 @@
++#pragma once
++
++#include "llama.h"
++
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++// 只比较已生成的 token。当前后缀匹配历史 n-gram 的前 n-1 项时，禁止其末项。
++// logits 按完整词表的 token id 排列。直接查历史避免为每个位置复制一份长前缀。
++inline void common_mask_repeated_ngrams(const std::vector<llama_token> & generated, size_t n,
++                                        std::vector<llama_token_data> & logits) {
++    if (n == 0 || generated.size() < n) {
++        return;
++    }
++
++    const auto suffix = generated.end() - (n - 1);
++    for (auto start = generated.begin(); start != suffix; ++start) {
++        if (n == 1 || (*start == *suffix && std::equal(start + 1, start + (n - 1), suffix + 1))) {
++            logits[start[n - 1]].logit = -INFINITY;
++        }
++    }
++}
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd9..471e50d 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -3,6 +3,7 @@
+ #include "common.h"
+ #include "fit.h"
+ #include "log.h"
++#include "no-repeat-ngram.h"
+ #include "reasoning-budget.h"
+ 
+ #include "ggml.h"
+@@ -117,6 +118,7 @@ struct common_sampler {
+     struct llama_sampler * chain;
+ 
+     ring_buffer<llama_token> prev;
++    std::vector<llama_token> generated;
+ 
+     std::vector<llama_token_data> cur;
+ 
+@@ -127,6 +129,7 @@ struct common_sampler {
+ 
+     void reset() {
+         prev.clear();
++        generated.clear();
+ 
+         llama_sampler_reset(chain);
+     }
+@@ -160,6 +163,8 @@ struct common_sampler {
+             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+             }
++            // 在 top-k 和贪心选择之前屏蔽，语法校验失败后重采样也会走这里。
++            common_mask_repeated_ngrams(generated, params.no_repeat_ngram_size, cur);
+         }
+ 
+         cur_p = { cur.data(), cur.size(), -1, false };
+@@ -427,6 +432,11 @@ struct common_sampler * common_sampler_init(
+         llama_sampler_chain_add(chain, smpl);
+     }
+ 
++    // 必须在选出 token 之前使用完整词表，不能让后端提前采样。
++    if (params.no_repeat_ngram_size > 0) {
++        params.backend_sampling = false;
++    }
++
+     if (grmr && params.backend_sampling) {
+         LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
+ 
+@@ -445,6 +455,7 @@ struct common_sampler * common_sampler_init(
+         /* .rbudget = */ rbudget,
+         /* .chain   = */ chain,
+         /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
++        /* .generated = */ {},
+         /* .cur     = */ {},
+         /* .cur_p   = */ {},
+         // mix it, the chain and the draft are seeded from this one too
+@@ -513,6 +524,9 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
+     llama_sampler_accept(gsmpl->chain, token);
+ 
+     gsmpl->prev.push_back(token);
++    if (is_generated && gsmpl->params.no_repeat_ngram_size > 0) {
++        gsmpl->generated.push_back(token);
++    }
+ }
+ 
+ void common_sampler_reset(struct common_sampler * gsmpl) {
+@@ -530,6 +544,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
+         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
+         /* .prev    = */ gsmpl->prev,
++        /* .generated = */ gsmpl->generated,
+         /* .cur     = */ gsmpl->cur,
+         /* .cur_p   = */ gsmpl->cur_p,
+         /* .rng     = */ gsmpl->rng,
+@@ -550,6 +565,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+ 
+     dst->params     = src->params;
+     dst->prev       = src->prev;
++    dst->generated  = src->generated;
+     dst->cur        = src->cur;
+     dst->cur_p      = src->cur_p;
+     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index ccae245..8309d4f 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -125,6 +125,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+     add((new field_num("dynatemp_exponent", params.sampling.dynatemp_exponent))
+         ->set_desc("Dynamic temperature exponent, controls how entropy maps to temperature"));
+ 
++    add((new field_num("no_repeat_ngram_size", params.sampling.no_repeat_ngram_size))
++        ->set_hard_limits(0, INT32_MAX)
++        ->set_desc("Forbid repeated n-grams in generated tokens (0 = disabled)"));
++
+     add((new field_num("repeat_last_n", params.sampling.penalty_last_n))
+         ->set_hard_limits(0, INT32_MAX)
+         ->set_desc("Last n tokens to consider for penalizing repetition (0 = disabled)"));

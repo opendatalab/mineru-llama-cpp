@@ -273,6 +273,13 @@ Images go in `content` as `{"type": "image_url", "image_url": {"url": "data:imag
 `docs/superpowers/specs/2026-08-03-mineru-llama-cpp-engine-design.md` §6 for
 why).
 
+For document recognition, pass `SamplingParams(no_repeat_ngram_size=100)`
+to prevent a 100-token sequence from appearing twice in the same output.
+The sampler excludes the prompt and masks matching continuations before
+top-k or greedy selection. This is independent of `repeat_last_n`. Omit
+the option or set it to `0` to disable it. Legitimate repeated passages
+of that length are also affected.
+
 ### Engine parameters
 
 | Parameter | Default | Description |

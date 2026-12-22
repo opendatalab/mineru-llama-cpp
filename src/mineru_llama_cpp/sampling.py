@@ -66,7 +66,13 @@ class SamplingParams:
     min_keep: int | None = None
     ignore_eos: bool | None = None
 
+    # 仅约束当前请求的输出，0 或 None 关闭。追加字段以保留已有位置参数的顺序。
+    no_repeat_ngram_size: int | None = None
+
     def to_json_fields(self) -> dict:
         """Returns a dict of only the explicitly-set (non-None) fields,
         suitable for merging into an OpenAI-style chat completion body."""
+        size = self.no_repeat_ngram_size
+        if size is not None and (type(size) is not int or not 0 <= size <= 2**31 - 1):
+            raise ValueError("no_repeat_ngram_size must be an integer between 0 and 2147483647")
         return {k: v for k, v in asdict(self).items() if v is not None}
